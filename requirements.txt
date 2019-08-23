@@ -5,3 +5,6 @@ python-pam~=2.0
 PyYAML~=6.0
 passlib~=1.7
 bcrypt~=4.3
+six~=1.13
+lxml
+sqlalchemy
