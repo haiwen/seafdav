@@ -28,6 +28,21 @@ SYNCHRONOUS = 1
 
 INFINITE_QUOTA = -2
 
+# HTTP methods that only read data.  Path permissions are enforced for these
+# methods; write methods keep using the existing check_permission_by_path()
+# checks in the write handlers.
+READ_METHODS = ("GET", "HEAD", "PROPFIND")
+
+# Permissions that imply the user may download file content.  Everything else
+# (preview, cloud-edit, invisible, None, custom-<id>) must not be readable via
+# WebDAV.  Custom permissions cannot be resolved inside seafdav, so they are
+# treated conservatively as no-download.
+DOWNLOAD_PERMISSIONS = ("r", "rw", "admin")
+
+
+def is_download_permission(permission):
+    return permission in DOWNLOAD_PERMISSIONS
+
 
 def sort_repo_list(repos):
     return sorted(repos, key=lambda r: r.id)
@@ -390,11 +405,46 @@ class SeafDirResource(DAVCollection):
     def is_link(self):
         return os.path.islink(self._file_path)
 
+    def _get_member_permission_map(self):
+        """Return {name: permission} for this directory in one RPC.
+
+        list_dir_with_perm() returns every entry together with the effective
+        permission for the current user, so listing a directory does not need
+        one check_permission_by_path() call per entry.
+        """
+        dir_path = self.rel_path or "/"
+        try:
+            entries = seafile_api.list_dir_with_perm(
+                self.repo.id, dir_path, self.obj.obj_id, self.username, -1, -1)
+        except SearpcError as e:
+            raise DAVError(HTTP_INTERNAL_ERROR, e.msg) from e
+
+        return dict((entry.props.obj_name, entry.permission)
+                    for entry in entries)
+
+    def _get_read_permission_map(self):
+        """Return a permission map for read requests, else None.
+
+        Write requests (COPY/MOVE use get_member_list() to enumerate the
+        source) must keep their previous behavior, so filtering is only
+        applied to read methods.
+        """
+        if self.environ.get("REQUEST_METHOD", "").upper() in READ_METHODS:
+            return self._get_member_permission_map()
+        return None
+
     def get_member_names(self):
+        permission_map = self._get_read_permission_map()
         namelist = []
         for e in self.obj.dirs:
+            if permission_map is not None and \
+                    not is_download_permission(permission_map.get(e[0])):
+                continue
             namelist.append(e[0])
         for e in self.obj.files:
+            if permission_map is not None and \
+                    not is_download_permission(permission_map.get(e[0])):
+                continue
             namelist.append(e[0])
         return namelist
 
@@ -416,6 +466,7 @@ class SeafDirResource(DAVCollection):
     def get_member_list(self):
         member_list = []
         d = self.obj
+        permission_map = self._get_read_permission_map()
 
         if d.version == 0:
             file_mtimes = []
@@ -428,6 +479,10 @@ class SeafDirResource(DAVCollection):
             for entry in file_mtimes:
                 mtimes[entry.file_name] = entry.last_modified
         for name, dent in d.dirents.items():
+            if permission_map is not None and \
+                    not is_download_permission(permission_map.get(name)):
+                continue
+
             member_path = posixpath.join(self.path, name)
             member_rel_path = posixpath.join(self.rel_path, name)
 
@@ -611,6 +666,25 @@ class SeafDirResource(DAVCollection):
         return True
 
 
+def get_repo_download_permission(repo, username):
+    """Return the effective repo-level permission for *username*.
+
+    Repos returned by the various seafile_api list calls normally carry a
+    ``permission`` attribute.  Owned repos are tagged with ``rw`` by
+    getAccessibleRepos().  For anything else, fall back to one RPC so that an
+    unknown permission is not treated as downloadable.
+    """
+    permission = getattr(repo, "permission", None)
+    if permission is None:
+        try:
+            permission = seafile_api.check_permission(repo.id, username)
+        except SearpcError as e:
+            util.warn("Failed to check permission for repo %s: %s"
+                      % (repo.id, e.msg))
+            return None
+    return permission
+
+
 class RootResource(DAVCollection):
 
     def __init__(self, username, environ, show_repo_id):
@@ -638,8 +712,14 @@ class RootResource(DAVCollection):
         # return int(time.time())
         return None
 
-    def get_member_names(self):
+    def _get_downloadable_repos(self):
         all_repos = getAccessibleRepos(self.username, self.org_id, self.is_guest)
+        return [repo for repo in all_repos
+                if is_download_permission(
+                    get_repo_download_permission(repo, self.username))]
+
+    def get_member_names(self):
+        all_repos = self._get_downloadable_repos()
 
         name_hash = {}
         for r in all_repos:
@@ -671,7 +751,7 @@ class RootResource(DAVCollection):
         The default implementation call getMemberNames() then call getMember()
         for each name. This calls getAccessibleRepos() for too many times.
         """
-        all_repos = getAccessibleRepos(self.username, self.org_id, self.is_guest)
+        all_repos = self._get_downloadable_repos()
 
         name_hash = {}
         for r in all_repos:
@@ -779,6 +859,17 @@ class SeafileProvider(DAVProvider):
                 return None
             raise
 
+        if environ.get("REQUEST_METHOD", "").upper() in READ_METHODS:
+            try:
+                permission = seafile_api.check_permission_by_path(
+                    repo.id, rel_path or "/", username)
+            except SearpcError as e:
+                raise DAVError(HTTP_INTERNAL_ERROR, e.msg) from e
+            if not is_download_permission(permission):
+                # Returning None makes wsgidav answer 404, which also hides
+                # the existence of invisible paths.
+                return None
+
         if isinstance(obj, SeafDir):
             return SeafDirResource(path, repo, rel_path, obj, environ)
         return SeafileResource(path, repo, rel_path, obj, environ, self.block_map, self.block_map_lock)
@@ -878,6 +969,10 @@ def getAccessibleRepos(username, org_id, is_guest):
             # store_id is used by seafobj to access fs object.
             # repo's store_id is equal to repo_id except virtual_repo.
             orepo.store_id = orepo.repo_id
+            # Owned repos do not carry a permission attribute, but the owner
+            # always has read-write access.
+            if getattr(orepo, "permission", None) is None:
+                orepo.permission = "rw"
             addRepo(orepo)
 
     try:
