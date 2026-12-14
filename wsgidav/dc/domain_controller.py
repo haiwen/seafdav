@@ -122,17 +122,54 @@ class SeafileDomainController(BaseDomainController):
             return False
 
         if multi_tenancy_enabled():
+
+            org_id = None
             try:
                 orgs = api.get_orgs_by_user(username)
                 if orgs:
-                    environ['seafile.org_id'] = orgs[0].org_id
-            except Exception:
-                _logger.exception('get_orgs_by_user')
-                pass
+                    org_id = orgs[0].org_id
+            except Exception as e:
+                _logger.exception(e)
+                return False
+
+            if org_id is not None:
+                if not self._is_org_active(org_id):
+                    _logger.warning('User %s in org %s is deactivated', username, org_id)
+                    return False
+
+                environ['seafile.org_id'] = org_id
 
         environ["http_authenticator.username"] = username
 
         return True
+
+    def _is_org_active(self, org_id):
+        """Return False only when the org is known to be deactivated.
+
+        Orgs without a row in organizations_orgsettings are active, which is
+        the same rule seahub's OrgSettings.get_is_active_by_org applies.
+        """
+        if not self.session_cls:
+            return True
+
+        session = None
+        try:
+            session = self.session_cls()
+            orgsettings = seahub_db.Base.classes.organizations_orgsettings
+            is_active = session.query(orgsettings.is_active).filter(
+                orgsettings.org_id == org_id
+            ).scalar()
+        except Exception as e:
+            _logger.exception('Failed to check status of org %s: %s', org_id, e)
+            return True
+        finally:
+            if session:
+                session.close()
+
+        if is_active is None:
+            return True
+
+        return bool(is_active)
 
 
 def validate_secret(session, ccnet_email, password):
