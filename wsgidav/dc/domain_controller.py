@@ -161,7 +161,7 @@ class SeafileDomainController(BaseDomainController):
             ).scalar()
         except Exception as e:
             _logger.exception('Failed to check status of org %s: %s', org_id, e)
-            return True
+            return False
         finally:
             if session:
                 session.close()
