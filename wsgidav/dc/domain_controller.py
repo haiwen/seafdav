@@ -195,7 +195,7 @@ def enableTwoFactorAuth(session, email):
         q = session.query(constance_config.value) \
                    .filter(constance_config.constance_key == 'ENABLE_TWO_FACTOR_AUTH')
         res = q.first()
-        if res:
+        if res and res[0] is not None:
             global_two_factor_auth = pickle.loads(base64.b64decode(res[0]))
 
     if global_two_factor_auth:
