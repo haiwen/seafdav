@@ -312,8 +312,7 @@ def _loadSeafileSettings(config):
         if cp.has_option(section_name, 'timeout'):
             timeout = cp.get(section_name, 'timeout')
         if cp.has_option(section_name, 'show_repo_id'):
-            if cp.get(section_name, 'show_repo_id').lower() == 'true':
-                show_repo_id = True
+            show_repo_id = cp.get(section_name, 'show_repo_id').lower() == 'true'
 
     # Setup provider mapping for Seafile. E.g. /seafdav -> seafile provider.
     provider_mapping = {}
