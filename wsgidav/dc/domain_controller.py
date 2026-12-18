@@ -1,5 +1,6 @@
 import hashlib
 import base64
+import pickle
 import seahub.settings as seahub_settings
 from seaserv import ccnet_api as api
 from wsgidav.dc.seaf_utils import multi_tenancy_enabled
@@ -225,20 +226,14 @@ def enableTwoFactorAuth(session, email):
     if hasattr(seahub_settings, 'ENABLE_SETTINGS_VIA_WEB'):
         enable_settings_via_web = seahub_settings.ENABLE_SETTINGS_VIA_WEB
 
-    global_two_factor_auth = False
+    global_two_factor_auth = getattr(seahub_settings, 'ENABLE_TWO_FACTOR_AUTH', False)
     if enable_settings_via_web:
         constance_config = seahub_db.Base.classes.constance_config
         q = session.query(constance_config.value) \
                    .filter(constance_config.constance_key == 'ENABLE_TWO_FACTOR_AUTH')
         res = q.first()
-        if res:
-            if res[0] == 'gAJLAS4=':
-                global_two_factor_auth = True
-            else:
-                return False
-
-    elif hasattr(seahub_settings, 'ENABLE_TWO_FACTOR_AUTH'):
-        global_two_factor_auth = seahub_settings.ENABLE_TWO_FACTOR_AUTH
+        if res and res[0] is not None:
+            global_two_factor_auth = pickle.loads(base64.b64decode(res[0]))
 
     if global_two_factor_auth:
 
