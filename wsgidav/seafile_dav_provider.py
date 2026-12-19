@@ -18,6 +18,7 @@ from seafobj import commit_mgr, fs_mgr
 from seafobj.fs import SeafFile, SeafDir
 from seafobj.blocks import block_mgr
 from wsgidav.dc.seaf_utils import SEAFILE_DATA_DIR
+import seahub.settings as seahub_settings
 
 __docformat__ = "reStructuredText"
 
@@ -43,6 +44,10 @@ ACTIVE_CONTENT_MIME_TYPES = frozenset(
         "text/xsl",
     }
 )
+
+
+def is_visible_permission(permission):
+    return bool(permission) and permission != "invisible"
 
 
 def sort_repo_list(repos):
@@ -443,11 +448,29 @@ class SeafDirResource(DAVCollection):
     def is_link(self):
         return os.path.islink(self._file_path)
 
+    def _get_member_permission_map(self):
+        """Return {name: permission} for this directory in one RPC.
+        """
+        dir_path = self.rel_path or "/"
+        try:
+            entries = seafile_api.list_dir_with_perm(
+                self.repo.id, dir_path, self.obj.obj_id, self.username, -1, -1)
+        except SearpcError as e:
+            raise DAVError(HTTP_INTERNAL_ERROR, e.msg)
+
+        return dict((entry.props.obj_name, entry.permission)
+                    for entry in entries)
+
     def get_member_names(self):
+        permission_map = self._get_member_permission_map()
         namelist = []
         for e in self.obj.dirs:
+            if not is_visible_permission(permission_map.get(e[0])):
+                continue
             namelist.append(e[0])
         for e in self.obj.files:
+            if not is_visible_permission(permission_map.get(e[0])):
+                continue
             namelist.append(e[0])
         return namelist
 
@@ -469,6 +492,7 @@ class SeafDirResource(DAVCollection):
     def get_member_list(self):
         member_list = []
         d = self.obj
+        permission_map = self._get_member_permission_map()
 
         if d.version == 0:
             file_mtimes = []
@@ -481,6 +505,9 @@ class SeafDirResource(DAVCollection):
             for entry in file_mtimes:
                 mtimes[entry.file_name] = entry.last_modified
         for name, dent in d.dirents.items():
+            if not is_visible_permission(permission_map.get(name)):
+                continue
+
             member_path = posixpath.join(self.path, name)
             member_rel_path = posixpath.join(self.rel_path, name)
 
@@ -910,6 +937,7 @@ def getRepoByName(repo_name, username, org_id, is_guest):
 
 
 def getAccessibleRepos(username, org_id, is_guest):
+
     all_repos = {}
 
     def addRepo(repo):
@@ -944,6 +972,7 @@ def getAccessibleRepos(username, org_id, is_guest):
         repos = get_group_repos(username, org_id)
     except SearpcError:
         util.warn("Failed to get groups for %s" % username)
+
     for grepo in repos:
         if grepo:
             addRepo(grepo)
@@ -955,16 +984,8 @@ def getAccessibleRepos(username, org_id, is_guest):
     return all_repos.values()
 
 
-def get_group_repos(username, org_id):
-    if org_id:
-        group_repos = seafile_api.get_org_group_repos_by_user(username, org_id)
-    else:
-        group_repos = seafile_api.get_group_repos_by_user(username)
-
-    return [repo for repo in group_repos if repo.repo_type != 'wiki']
-
-
 def get_owned_repos(username, org_id):
+
     if org_id:
         owned_repos = seafile_api.get_org_owned_repo_list(org_id, username)
     else:
@@ -976,20 +997,51 @@ def get_owned_repos(username, org_id):
 def get_share_in_repo_list(username, org_id):
     """List share in repos.
     """
+
     if org_id:
         repo_list = seafile_api.get_org_share_in_repo_list(org_id, username,
                                                            -1, -1)
     else:
         repo_list = seafile_api.get_share_in_repo_list(username, -1, -1)
 
-    return [repo for repo in repo_list if repo.repo_type != 'wiki']
+    repos = []
+    for repo in repo_list:
+        if repo.repo_type == 'wiki':
+            continue
+        if repo.permission == 'invisible':
+            continue
+        repos.append(repo)
+
+    return repos
+
+
+def get_group_repos(username, org_id):
+
+    if org_id:
+        repo_list = seafile_api.get_org_group_repos_by_user(username, org_id)
+    else:
+        repo_list = seafile_api.get_group_repos_by_user(username)
+
+    repos = []
+    for repo in repo_list:
+        if repo.repo_type == 'wiki':
+            continue
+        if repo.permission == 'invisible':
+            continue
+        repos.append(repo)
+
+    return repos
 
 
 def list_inner_pub_repos(username, org_id, is_guest):
+
     if is_guest:
         return []
 
     if org_id:
         return seafile_api.list_org_inner_pub_repos(org_id)
+
+    if getattr(seahub_settings, "CLOUD_MODE", False):
+        return []
 
     return seafile_api.get_inner_pub_repo_list()
