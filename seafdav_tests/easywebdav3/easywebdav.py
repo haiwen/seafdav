@@ -4,7 +4,7 @@ from numbers import Number
 import xml.etree.cElementTree as xml
 from collections import namedtuple
 from http.client import responses as HTTP_CODES
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 DOWNLOAD_CHUNK_SIZE_BYTES = 1 * 1024 * 1024
 
@@ -44,6 +44,8 @@ class OperationFailed(WebdavException):
         PUT = "upload",
         DELETE = "delete",
         MKCOL = "create directory",
+        COPY = "copy",
+        MOVE = "move",
         PROPFIND = "list directory",
         )
 
@@ -141,6 +143,20 @@ class Client(object):
 
     def delete(self, path):
         self._send('DELETE', path, 204)
+
+    def copy(self, source, destination):
+        headers = {
+            'Destination': quote(self._get_url(destination), safe=':/'),
+            'Overwrite': 'T',
+        }
+        self._send('COPY', source, (201, 204), headers=headers)
+
+    def move(self, source, destination):
+        headers = {
+            'Destination': quote(self._get_url(destination), safe=':/'),
+            'Overwrite': 'T',
+        }
+        self._send('MOVE', source, (201, 204), headers=headers)
 
     def upload(self, local_path_or_fileobj, remote_path):
         if isinstance(local_path_or_fileobj, str):

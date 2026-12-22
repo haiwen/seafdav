@@ -11,10 +11,13 @@ from functools import wraps
 from contextlib import contextmanager
 from client import SeafDavClient, USER, PASSWORD
 from easywebdav3.easywebdav import OperationFailed as WebDAVOperationFailed
-from seaserv import seafile_api as api
+from seaserv import seafile_api as api, ccnet_api
 
 davclient = SeafDavClient()
 TEST_REPO = None
+VIEWER_USER = os.environ.get('SEAFILE_TEST_VIEWER_USERNAME',
+                             'dav-test-viewer@example.com')
+VIEWER_PASSWORD = os.environ.get('SEAFILE_TEST_VIEWER_PASSWORD', 'test')
 
 def randstring(length=20):
     return ''.join(random.choice(string.ascii_lowercase) for i in range(length))
@@ -27,7 +30,7 @@ def dav_basename(f):
     return posixpath.basename(path.rstrip('/'))
 
 @contextmanager
-def tmp_repo(name=None, desc=None):
+def tmp_repo(name=None, desc=None, owner=USER, delete=False):
     """Create a temporary repo for test before the function exectutes, and delete
     the repo after that.
 
@@ -38,13 +41,16 @@ def tmp_repo(name=None, desc=None):
     """
     name = name or randstring()
     desc = desc or randstring()
-    repo_id = api.create_repo(name, desc, USER, enc_version=None)
+    repo_id = api.create_repo(name, desc, owner, enc_version=None)
     repo = {"id" : repo_id, "name" : name}
     try:
         yield repo
     finally:
-        pass
-        #api.remove_repo(repo_id)
+        if delete:
+            try:
+                api.remove_repo(repo_id)
+            except Exception:
+                pass
 
 def use_tmp_repo(func):
     """Create a temporary repo for test before the function exectutes, and delete
@@ -66,6 +72,43 @@ def use_tmp_repo(func):
     return wrapper
 
 class SeafDAVTestCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            ccnet_api.add_emailuser(VIEWER_USER, VIEWER_PASSWORD, 0, 1)
+        except Exception:
+            pass
+        cls.viewer = SeafDavClient(user=VIEWER_USER, password=VIEWER_PASSWORD)
+
+    def _assert_file_exists(self, repo, path):
+        self.assertIsNotNone(api.get_file_id_by_path(repo['id'], path),
+                             'file %s should exist' % path)
+
+    def _assert_file_content(self, client, repo, path, expected):
+        self.assertEqual(client.repo_getfile(repo, path), expected,
+                         'file %s content should match' % path)
+
+    def _test_file_content(self):
+        testfpath = os.path.join(os.path.dirname(__file__), 'data', 'test.txt')
+        with open(testfpath, 'rb') as fp:
+            return fp.read()
+
+    def _assert_dir_exists(self, repo, path):
+        self.assertIsNotNone(api.get_dir_id_by_path(repo['id'], path),
+                             'directory %s should exist' % path)
+
+    def _assert_path_absent(self, repo, path):
+        self.assertIsNone(api.get_file_id_by_path(repo['id'], path),
+                          'file %s should not exist' % path)
+        self.assertIsNone(api.get_dir_id_by_path(repo['id'], path),
+                          'directory %s should not exist' % path)
+
+    def _create_copy_move_tree(self, repo, owner):
+        testfpath = os.path.join(os.path.dirname(__file__), 'data', 'test.txt')
+        api.post_file(repo['id'], testfpath, '/', 'file.txt', owner)
+        api.post_dir(repo['id'], '/', 'dir', owner)
+        api.post_file(repo['id'], testfpath, '/dir', 'child.txt', owner)
+
     def test_list_repos(self):
         """Test list repos in the top level."""
         def verify_repos_count(n=None):
@@ -176,13 +219,106 @@ class SeafDAVTestCase(unittest.TestCase):
                          (randstring(5), randstring(5)))
 
     def test_copy_move(self):
-        """Test copy/move files and folders."""
-        # XXX: python-easwebday does not support webdav COPY/MOVE operation yet.
-        # with tmp_repo() as ra:
-        #     with tmp_repo() as rb:
-        #         roota = ra.get_dir('/')
-        #         rootb = rb.get_dir('/')
-        pass
+        """Test allowed file and directory COPY/MOVE operations."""
+        with tmp_repo(delete=True) as src:
+            with tmp_repo(delete=True) as dst:
+                self._create_copy_move_tree(src, USER)
+                expected = self._test_file_content()
+
+                # Same-repo COPY/MOVE also exercises the common WebDAV rename path.
+                davclient.repo_copy(src, '/file.txt', src, '/same-copied.txt')
+                self._assert_file_content(davclient, src, '/same-copied.txt', expected)
+                davclient.repo_move(src, '/same-copied.txt', src, '/same-moved.txt')
+                self._assert_path_absent(src, '/same-copied.txt')
+                self._assert_file_content(davclient, src, '/same-moved.txt', expected)
+
+                davclient.repo_copy(src, '/file.txt', dst, '/copied.txt')
+                self._assert_file_exists(src, '/file.txt')
+                self._assert_file_content(davclient, dst, '/copied.txt', expected)
+
+                davclient.repo_move(src, '/file.txt', dst, '/moved.txt')
+                self._assert_path_absent(src, '/file.txt')
+                self._assert_file_content(davclient, dst, '/moved.txt', expected)
+
+                davclient.repo_copy(src, '/dir', src, '/same-dir-copy')
+                self._assert_file_content(davclient, src, '/same-dir-copy/child.txt', expected)
+                davclient.repo_move(src, '/same-dir-copy', src, '/same-dir-moved')
+                self._assert_path_absent(src, '/same-dir-copy')
+                self._assert_file_content(davclient, src, '/same-dir-moved/child.txt', expected)
+
+                davclient.repo_copy(src, '/dir', dst, '/copied-dir')
+                self._assert_file_exists(src, '/dir/child.txt')
+                self._assert_dir_exists(dst, '/copied-dir')
+                self._assert_file_content(davclient, dst, '/copied-dir/child.txt', expected)
+
+                davclient.repo_move(src, '/dir', dst, '/moved-dir')
+                self._assert_path_absent(src, '/dir')
+                self._assert_dir_exists(dst, '/moved-dir')
+                self._assert_file_content(davclient, dst, '/moved-dir/child.txt', expected)
+
+    def test_copy_move_from_readonly_source(self):
+        """COPY from a read-only source is allowed; MOVE is denied."""
+        with tmp_repo(delete=True) as src:
+            with tmp_repo(owner=VIEWER_USER, delete=True) as dst:
+                self.assertEqual(api.share_repo(src['id'], USER, VIEWER_USER, 'r'), 0)
+                self._create_copy_move_tree(src, USER)
+                viewer = self.viewer
+                expected = self._test_file_content()
+
+                viewer.repo_copy(src, '/file.txt', dst, '/copied.txt')
+                self._assert_file_content(viewer, src, '/file.txt', expected)
+                self._assert_file_content(viewer, dst, '/copied.txt', expected)
+
+                with self.assertRaises(WebDAVOperationFailed) as cm:
+                    viewer.repo_move(src, '/file.txt', dst, '/moved.txt')
+                self.assertEqual(cm.exception.actual_code, 403)
+                self._assert_file_content(viewer, src, '/file.txt', expected)
+                self._assert_path_absent(dst, '/moved.txt')
+
+                viewer.repo_copy(src, '/dir', dst, '/copied-dir')
+                self._assert_file_content(viewer, src, '/dir/child.txt', expected)
+                self._assert_file_content(viewer, dst, '/copied-dir/child.txt', expected)
+
+                with self.assertRaises(WebDAVOperationFailed) as cm:
+                    viewer.repo_move(src, '/dir', dst, '/moved-dir')
+                self.assertEqual(cm.exception.actual_code, 403)
+                self._assert_file_content(viewer, src, '/dir/child.txt', expected)
+                self._assert_path_absent(dst, '/moved-dir')
+
+    def test_copy_move_to_readonly_destination(self):
+        """COPY/MOVE to a read-only destination are denied and leave both sides unchanged."""
+        with tmp_repo(owner=VIEWER_USER, delete=True) as src:
+            with tmp_repo(delete=True) as dst:
+                self.assertEqual(api.share_repo(dst['id'], USER, VIEWER_USER, 'r'), 0)
+                self._create_copy_move_tree(src, VIEWER_USER)
+                viewer = self.viewer
+                expected = self._test_file_content()
+
+                testfpath = os.path.join(os.path.dirname(__file__), 'data', 'test.txt')
+                api.post_file(dst['id'], testfpath, '/', 'existing-target.txt', USER)
+                target_file_id = api.get_file_id_by_path(dst['id'], '/existing-target.txt')
+                api.post_dir(dst['id'], '/', 'existing-target-dir', USER)
+                api.post_file(dst['id'], testfpath, '/existing-target-dir', 'sentinel.txt', USER)
+                target_dir_id = api.get_dir_id_by_path(dst['id'], '/existing-target-dir')
+
+                for operation in (viewer.repo_copy, viewer.repo_move):
+                    with self.assertRaises(WebDAVOperationFailed) as cm:
+                        operation(src, '/file.txt', dst, '/existing-target.txt')
+                    self.assertEqual(cm.exception.actual_code, 403)
+                    self._assert_file_content(viewer, src, '/file.txt', expected)
+                    self.assertEqual(api.get_file_id_by_path(dst['id'], '/existing-target.txt'),
+                                     target_file_id)
+                    self._assert_file_content(davclient, dst, '/existing-target.txt', expected)
+
+                for operation in (viewer.repo_copy, viewer.repo_move):
+                    with self.assertRaises(WebDAVOperationFailed) as cm:
+                        operation(src, '/dir', dst, '/existing-target-dir')
+                    self.assertEqual(cm.exception.actual_code, 403)
+                    self._assert_file_content(viewer, src, '/dir/child.txt', expected)
+                    self.assertEqual(api.get_dir_id_by_path(dst['id'], '/existing-target-dir'),
+                                     target_dir_id)
+                    self._assert_file_content(davclient, dst,
+                                              '/existing-target-dir/sentinel.txt', expected)
 
     def test_repo_name_conflict(self):
         """Test the case when multiple repos have the same name"""
