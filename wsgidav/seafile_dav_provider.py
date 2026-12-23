@@ -28,6 +28,22 @@ SYNCHRONOUS = 1
 
 INFINITE_QUOTA = -2
 
+# MIME types that browsers can treat as active documents.  WebDAV files of
+# these types must not be rendered inline in the Seafile/Seahub origin.
+# PDF is intentionally not included here: it is handled by the browser's
+# PDF viewer and is not part of the HTML/SVG/XHTML issue this fix targets.
+ACTIVE_CONTENT_MIME_TYPES = frozenset(
+    {
+        "text/html",
+        "application/xhtml+xml",
+        "image/svg+xml",
+        "application/xml",
+        "text/xml",
+        "application/xslt+xml",
+        "text/xsl",
+    }
+)
+
 
 def sort_repo_list(repos):
     return sorted(repos, key=lambda r: r.id)
@@ -141,6 +157,37 @@ class SeafileResource(DAVNonCollection):
         # print "mimetype(%s): return %r" % (self.path, mimetype)
         # return mimetype
         return util.guess_mime_type(self.path)
+
+    def finalize_headers(self, environ, response_headers):
+        """Add security headers to Seafile file GET/HEAD responses.
+
+        WsgiDAV calls this hook from ``_send_resource()`` right before the
+        response starts, for both full and partial responses.  It is not used
+        for collection GETs, so the directory browser is unaffected.
+
+        Active documents (HTML/XHTML/SVG/XML/XSLT) are forced to download:
+        a browser must not execute user-uploaded content in the Seafile origin.
+        ``Content-Security-Policy: sandbox`` is kept as defense in depth in
+        case a client or proxy ignores ``Content-Disposition``.  ``nosniff``
+        is added to every Seafile file response, but it is not a substitute
+        for the attachment policy: it does not stop an explicit text/html
+        response from being rendered as HTML.
+        """
+        mimetype = self.get_content_type() or ""
+        media_type = mimetype.split(";", 1)[0].strip().lower()
+
+        headers = [("X-Content-Type-Options", "nosniff")]
+        if media_type in ACTIVE_CONTENT_MIME_TYPES:
+            headers.extend(
+                [
+                    ("Content-Disposition", "attachment"),
+                    ("Content-Security-Policy", "sandbox"),
+                ]
+            )
+
+        # Replace any values supplied by configuration instead of appending
+        # duplicate headers with the same name.
+        util.update_headers_in_place(response_headers, headers)
 
     def get_creation_date(self):
         # return int(time.time())
