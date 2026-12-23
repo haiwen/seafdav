@@ -1,5 +1,6 @@
 from wsgidav.dav_error import DAVError, HTTP_BAD_REQUEST, HTTP_FORBIDDEN, \
-    HTTP_NOT_FOUND, HTTP_INTERNAL_ERROR, HTTP_TOO_MANY_FILES_IN_LIBRARY
+    HTTP_NOT_FOUND, HTTP_INTERNAL_ERROR, HTTP_TOO_MANY_FILES_IN_LIBRARY, \
+    HTTP_LOCKED
 
 from wsgidav.dav_provider import DAVProvider, DAVCollection, DAVNonCollection
 from threading import Timer, Lock
@@ -45,9 +46,60 @@ ACTIVE_CONTENT_MIME_TYPES = frozenset(
     }
 )
 
+R_PERMISSIONS = ("r", "rw", "admin")
+RW_PERMISSIONS = ("rw", "admin")
+
 
 def is_visible_permission(permission):
     return bool(permission) and permission != "invisible"
+
+
+def is_r_permission(permission):
+    return permission in R_PERMISSIONS
+
+
+def is_rw_permission(permission):
+    return permission in RW_PERMISSIONS
+
+
+def check_folder_permission(repo_id, path, username):
+    """Return the effective permission for path, or None when not accessible.
+
+    Same logic as seahub.views.check_folder_permission(): a read-only library
+    status downgrades every existing permission to read-only.
+    """
+    path = path or "/"
+    try:
+        permission = seafile_api.check_permission_by_path(repo_id, path, username)
+    except SearpcError as e:
+        raise DAVError(HTTP_INTERNAL_ERROR, e.msg) from e
+
+    if not is_visible_permission(permission):
+        return None
+
+    try:
+        if seafile_api.get_repo_status(repo_id) == 1:
+            return "r"
+    except SearpcError as e:
+        raise DAVError(HTTP_INTERNAL_ERROR, e.msg) from e
+
+    return permission
+
+
+def check_file_lock(repo_id, path, username):
+    """Raise 423 when path is locked by another user (Pro only feature)."""
+    if not getattr(seahub_settings, "IS_PRO_VERSION", False):
+        return
+
+    try:
+        lock_status = seafile_api.check_file_lock(repo_id, path.lstrip("/"), username)
+    except SearpcError as e:
+        raise DAVError(HTTP_INTERNAL_ERROR, e.msg) from e
+
+    if lock_status == 1:
+        raise DAVError(HTTP_LOCKED, "File is locked")
+    if lock_status not in (0, 2):
+        raise DAVError(HTTP_INTERNAL_ERROR, "Failed to check file lock")
 
 
 def sort_repo_list(repos):
@@ -208,6 +260,10 @@ class SeafileResource(DAVNonCollection):
     def is_link(self):
         return os.path.islink(self._file_path)
 
+    def prevent_locking(self):
+        return not is_rw_permission(check_folder_permission(
+            self.repo.id, os.path.dirname(self.rel_path) or "/", self.username))
+
     def get_last_modified(self):
         cached_mtime = getattr(self.obj, 'last_modified', None)
         if cached_mtime:
@@ -274,11 +330,11 @@ class SeafileResource(DAVNonCollection):
         if self.provider.readonly:
             raise DAVError(HTTP_FORBIDDEN)
 
-        try:
-            if seafile_api.check_permission_by_path(self.repo.id, self.rel_path, self.username) != "rw":
-                raise DAVError(HTTP_FORBIDDEN)
-        except SearpcError as e:
-            raise DAVError(HTTP_INTERNAL_ERROR, e.msg)
+        if not is_rw_permission(check_folder_permission(
+                self.repo.id, os.path.dirname(self.rel_path) or "/",
+                self.username)):
+            raise DAVError(HTTP_FORBIDDEN)
+        check_file_lock(self.repo.id, self.rel_path, self.username)
 
         if not self.check_repo_owner_quota(isnewfile, contentlength):
             raise DAVError(HTTP_FORBIDDEN, "The quota of the repo owner is exceeded")
@@ -319,12 +375,16 @@ class SeafileResource(DAVNonCollection):
             raise DAVError(HTTP_FORBIDDEN)
 
         try:
-            if seafile_api.check_permission_by_path(self.repo.id, self.rel_path, self.username) != "rw":
+            if not is_rw_permission(check_folder_permission(
+                    self.repo.id, os.path.dirname(self.rel_path) or "/",
+                    self.username)):
                 raise DAVError(HTTP_FORBIDDEN)
 
             file_id = seafile_api.get_file_id_by_path(self.repo.id, self.rel_path)
             if file_id is None:
                 return True
+
+            check_file_lock(self.repo.id, self.rel_path, self.username)
 
             parent, filename = os.path.split(self.rel_path)
             seafile_api.del_file(self.repo.id, parent, '[\"' + filename + '\"]', self.username)
@@ -352,13 +412,24 @@ class SeafileResource(DAVNonCollection):
             raise DAVError(HTTP_BAD_REQUEST)
 
         try:
-            if seafile_api.check_permission_by_path(dest_repo.id, self.rel_path, self.username) != "rw":
+            if not is_rw_permission(check_folder_permission(
+                    self.repo.id, os.path.dirname(self.rel_path) or "/",
+                    self.username)):
+                raise DAVError(HTTP_FORBIDDEN)
+            check_file_lock(self.repo.id, self.rel_path, self.username)
+
+            dest_dir_path = "/" + dest_dir if dest_dir else "/"
+            if not is_rw_permission(check_folder_permission(
+                    dest_repo.id, dest_dir_path, self.username)):
                 raise DAVError(HTTP_FORBIDDEN)
 
             src_dir, src_file = os.path.split(self.rel_path)
 
             if not seafile_api.is_valid_filename(dest_repo.id, dest_file):
                 raise DAVError(HTTP_BAD_REQUEST)
+
+            if seafile_api.get_file_id_by_path(dest_repo.id, rel_path) is not None:
+                check_file_lock(dest_repo.id, "/" + rel_path, self.username)
 
             seafile_api.move_file(self.repo.id, src_dir, '[\"' + src_file + '\"]',
                                   dest_repo.id, dest_dir, '[\"' + dest_file + '\"]',
@@ -384,8 +455,15 @@ class SeafileResource(DAVNonCollection):
             raise DAVError(HTTP_BAD_REQUEST)
 
         try:
-            if seafile_api.check_permission_by_path(dest_repo.id, self.rel_path, self.username) != "rw":
+            if not is_r_permission(check_folder_permission(
+                    self.repo.id, os.path.dirname(self.rel_path) or "/",
+                    self.username)):
                 raise DAVError(HTTP_FORBIDDEN)
+            dest_dir_path = "/" + dest_dir if dest_dir else "/"
+            if not is_rw_permission(check_folder_permission(
+                    dest_repo.id, dest_dir_path, self.username)):
+                raise DAVError(HTTP_FORBIDDEN)
+            check_file_lock(dest_repo.id, "/" + rel_path, self.username)
 
             src_dir, src_file = os.path.split(self.rel_path)
             if not src_file:
@@ -441,6 +519,10 @@ class SeafDirResource(DAVCollection):
 
     def is_link(self):
         return os.path.islink(self._file_path)
+
+    def prevent_locking(self):
+        return not is_rw_permission(
+            check_folder_permission(self.repo.id, self.rel_path or "/", self.username))
 
     def _get_member_permission_map(self):
         """Return {name: permission} for this directory in one RPC.
@@ -537,7 +619,8 @@ class SeafDirResource(DAVCollection):
             raise DAVError(HTTP_FORBIDDEN)
 
         try:
-            if seafile_api.check_permission_by_path(self.repo.id, self.rel_path, self.username) != "rw":
+            if not is_rw_permission(check_folder_permission(
+                    self.repo.id, self.rel_path, self.username)):
                 raise DAVError(HTTP_FORBIDDEN)
 
             if seafile_api.check_quota(self.repo.id) < 0:
@@ -581,7 +664,8 @@ class SeafDirResource(DAVCollection):
             raise DAVError(HTTP_FORBIDDEN)
 
         try:
-            if seafile_api.check_permission_by_path(self.repo.id, self.rel_path, self.username) != "rw":
+            if not is_rw_permission(check_folder_permission(
+                    self.repo.id, self.rel_path, self.username)):
                 raise DAVError(HTTP_FORBIDDEN)
 
             if not seafile_api.is_valid_filename(self.repo.id, name):
@@ -597,7 +681,8 @@ class SeafDirResource(DAVCollection):
             raise DAVError(HTTP_FORBIDDEN)
 
         try:
-            if seafile_api.check_permission_by_path(self.repo.id, self.rel_path, self.username) != "rw":
+            if not is_rw_permission(check_folder_permission(
+                    self.repo.id, self.rel_path, self.username)):
                 raise DAVError(HTTP_FORBIDDEN)
 
             parent, filename = os.path.split(self.rel_path)
@@ -631,12 +716,19 @@ class SeafDirResource(DAVCollection):
             raise DAVError(HTTP_BAD_REQUEST)
 
         try:
-            if seafile_api.check_permission_by_path(dest_repo.id, self.rel_path, self.username) != "rw":
+            if not is_rw_permission(check_folder_permission(
+                    self.repo.id, self.rel_path or "/",
+                    self.username)):
                 raise DAVError(HTTP_FORBIDDEN)
 
             src_dir, src_file = os.path.split(self.rel_path)
             if not src_file:
                 raise DAVError(HTTP_BAD_REQUEST)
+
+            dest_dir_path = "/" + dest_dir if dest_dir else "/"
+            if not is_rw_permission(check_folder_permission(
+                    dest_repo.id, dest_dir_path, self.username)):
+                raise DAVError(HTTP_FORBIDDEN)
 
             if not seafile_api.is_valid_filename(dest_repo.id, dest_file):
                 raise DAVError(HTTP_BAD_REQUEST)
@@ -666,12 +758,18 @@ class SeafDirResource(DAVCollection):
             raise DAVError(HTTP_BAD_REQUEST)
 
         try:
-            if seafile_api.check_permission_by_path(dest_repo.id, self.rel_path, self.username) != "rw":
+            if not is_r_permission(check_folder_permission(
+                    self.repo.id, self.rel_path, self.username)):
                 raise DAVError(HTTP_FORBIDDEN)
 
             src_dir, src_file = os.path.split(self.rel_path)
             if not src_file:
                 raise DAVError(HTTP_BAD_REQUEST)
+
+            dest_dir_path = "/" + dest_dir if dest_dir else "/"
+            if not is_rw_permission(check_folder_permission(
+                    dest_repo.id, dest_dir_path, self.username)):
+                raise DAVError(HTTP_FORBIDDEN)
 
             if not seafile_api.is_valid_filename(dest_repo.id, dest_file):
                 raise DAVError(HTTP_BAD_REQUEST)
@@ -711,6 +809,9 @@ class RootResource(DAVCollection):
     def getLastModified(self):
         # return int(time.time())
         return None
+
+    def prevent_locking(self):
+        return True
 
     def get_member_names(self):
         all_repos = getAccessibleRepos(self.username, self.org_id, self.is_guest)
@@ -852,6 +953,22 @@ class SeafileProvider(DAVProvider):
             if e.value == HTTP_NOT_FOUND:
                 return None
             raise
+
+        if isinstance(obj, SeafDir):
+            permission_path = rel_path or "/"
+        else:
+            permission_path = os.path.dirname(rel_path) or "/"
+        permission = check_folder_permission(repo.id, permission_path, username)
+        if not is_visible_permission(permission):
+            return None
+
+        request_method = environ.get("REQUEST_METHOD", "").upper()
+        if request_method in ("GET", "HEAD") and not is_r_permission(permission):
+            return None
+        if request_method == "PROPPATCH" and not is_rw_permission(permission):
+            return None
+        if request_method == "UNLOCK" and not is_rw_permission(permission):
+            return None
 
         if isinstance(obj, SeafDir):
             return SeafDirResource(path, repo, rel_path, obj, environ)
