@@ -4,7 +4,7 @@ import pickle
 import seahub.settings as seahub_settings
 from seaserv import ccnet_api as api
 from wsgidav.dc.seaf_utils import multi_tenancy_enabled
-from wsgidav.dc import seahub_db
+from wsgidav.dc import login_attempt, seahub_db
 import wsgidav.util as util
 from wsgidav.dc.base_dc import BaseDomainController
 from sqlalchemy.sql import exists
@@ -51,6 +51,30 @@ class SeafileDomainController(BaseDomainController):
         return ""
 
     def basic_auth_user(self, realmname, username, password, environ):
+        environ = environ if environ is not None else {}
+        login_ip = login_attempt.get_login_ip(environ)
+        if (
+            login_attempt.get_login_failed_attempts(username, login_ip)
+            >= seahub_settings.LOGIN_ATTEMPT_LIMIT
+        ):
+            environ["wsgidav.auth.login_attempt_retry_after"] = (
+                seahub_settings.LOGIN_ATTEMPT_TIMEOUT
+            )
+            return False
+
+        if self._basic_auth_user(realmname, username, password, environ):
+            login_attempt.clear_login_failed_attempts(username, login_ip)
+            return True
+
+        seahub_db.record_login_failure(self.session_cls, username, environ)
+        attempts = login_attempt.incr_login_failed_attempts(username, login_ip)
+        if attempts >= seahub_settings.LOGIN_ATTEMPT_LIMIT:
+            environ["wsgidav.auth.login_attempt_retry_after"] = (
+                seahub_settings.LOGIN_ATTEMPT_TIMEOUT
+            )
+        return False
+
+    def _basic_auth_user(self, realmname, username, password, environ):
 
         if "'" in username:
             return False

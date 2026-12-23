@@ -294,6 +294,23 @@ class HTTPAuthenticator(BaseMiddleware):
         )
         return [body]
 
+    def send_too_many_requests_response(
+        self, environ, start_response, retry_after=None
+    ):
+        if retry_after is None:
+            retry_after = environ.get("wsgidav.auth.login_attempt_retry_after")
+        _logger.warning(f"429 Too Many Requests (retry after {retry_after} seconds)")
+        body = util.to_bytes("Too Many Requests")
+        headers = [
+            ("Content-Type", "text/plain; charset=utf-8"),
+            ("Content-Length", str(len(body))),
+            ("Date", util.get_rfc1123_time()),
+        ]
+        if retry_after is not None:
+            headers.insert(0, ("Retry-After", str(retry_after)))
+        start_response("429 Too Many Requests", headers)
+        return [body]
+
     def handle_basic_auth_request(self, environ, start_response):
         realm = self.domain_controller.get_domain_realm(environ["PATH_INFO"], environ)
         auth_header = environ["HTTP_AUTHORIZATION"]
@@ -311,6 +328,16 @@ class HTTPAuthenticator(BaseMiddleware):
             environ["wsgidav.auth.realm"] = realm
             environ["wsgidav.auth.user_name"] = user_name
             return self.next_app(environ, start_response)
+
+        retry_after = environ.get("wsgidav.auth.login_attempt_retry_after")
+        if retry_after is not None:
+            _logger.warning(
+                f"Authentication (basic) blocked for user {user_name!r}, "
+                f"realm {realm!r}."
+            )
+            return self.send_too_many_requests_response(
+                environ, start_response, retry_after
+            )
 
         _logger.warning(
             f"Authentication (basic) failed for user {user_name!r}, realm {realm!r}."

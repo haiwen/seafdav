@@ -8,3 +8,5 @@ bcrypt~=4.3
 six~=1.13
 lxml
 sqlalchemy
+redis
+pylibmc
