@@ -9,3 +9,4 @@ six~=1.13
 lxml
 sqlalchemy
 redis
+pylibmc

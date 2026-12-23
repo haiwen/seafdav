@@ -12,30 +12,79 @@ from wsgidav.http_authenticator import HTTPAuthenticator
 
 
 class FakeCache:
-    """Mimic the raw redis.Redis calls used by login_attempt."""
+    """Mimic the cache interface used by login_attempt."""
 
     def __init__(self):
         self.data = {}
         self.timeouts = {}
-        self.expire_calls = []
+        self.increment_calls = []
 
     def get(self, key, default=None):
         return self.data.get(key, default)
 
+    def increment(self, key, timeout):
+        value = int(self.data.get(key, 0)) + 1
+        self.data[key] = value
+        self.increment_calls.append((key, timeout))
+        if value == 1:
+            self.timeouts[key] = timeout
+        return value
+
+    def delete(self, key):
+        self.data.pop(key, None)
+        self.timeouts.pop(key, None)
+
+
+class FakeRedisClient:
+    def __init__(self):
+        self.data = {}
+        self.expire_calls = []
+
+    def get(self, key):
+        return self.data.get(key)
+
     def incr(self, key, delta=1):
-        current = int(self.data.get(key, b"0"))
-        value = current + delta
-        self.data[key] = str(value).encode()
+        value = self.data.get(key, 0) + delta
+        self.data[key] = value
         return value
 
     def expire(self, key, timeout):
-        self.timeouts[key] = timeout
         self.expire_calls.append((key, timeout))
         return True
 
     def delete(self, key):
         self.data.pop(key, None)
+
+
+class FakeMemcachedClient:
+    def __init__(self):
+        self.data = {}
+        self.timeouts = {}
+        self.add_calls = []
+        self.incr_calls = []
+
+    def get(self, key):
+        return self.data.get(key)
+
+    def add(self, key, value, timeout):
+        self.add_calls.append((key, value, timeout))
+        if key in self.data:
+            return False
+        self.data[key] = value
+        self.timeouts[key] = timeout
+        return True
+
+    def incr(self, key, delta=1):
+        self.incr_calls.append(key)
+        if key not in self.data:
+            raise login_attempt.pylibmc.NotFound(key)
+        self.data[key] += delta
+        return self.data[key]
+
+    def delete(self, key):
+        self.data.pop(key, None)
         self.timeouts.pop(key, None)
+        return True
 
 
 @pytest.fixture
@@ -65,10 +114,10 @@ def test_incr_creates_keys_and_sets_timeout_once(fake_cache):
         "SeafdavLoginAttempt_username_alice": 600,
         "SeafdavLoginAttempt_ip_192.0.2.5": 600,
     }
-    expire_calls = list(fake_cache.expire_calls)
+    timeouts = dict(fake_cache.timeouts)
 
     assert login_attempt.incr_login_failed_attempts("alice", "192.0.2.5") == 3
-    assert fake_cache.expire_calls == expire_calls
+    assert fake_cache.timeouts == timeouts
 
 
 def test_get_login_failed_attempts_decodes_redis_values(fake_cache):
@@ -129,14 +178,145 @@ def test_redis_client_treats_empty_password_as_none(monkeypatch):
     assert created["password"] is None
 
 
-def test_non_redis_cache_provider_raises_clear_error(monkeypatch):
+def test_default_cache_provider_uses_redis_adapter(monkeypatch):
+    monkeypatch.delenv("CACHE_PROVIDER", raising=False)
+    monkeypatch.setattr(login_attempt, "_create_redis_client", lambda: "redis-client")
+    memcached_factory = MagicMock()
+    monkeypatch.setattr(login_attempt, "_create_memcached_client", memcached_factory)
+
+    cache = login_attempt._create_cache_client()
+
+    assert isinstance(cache, login_attempt._RedisCache)
+    assert cache._client == "redis-client"
+    memcached_factory.assert_not_called()
+
+
+def test_memcached_cache_provider_uses_memcached_adapter(monkeypatch):
     monkeypatch.setenv("CACHE_PROVIDER", "memcached")
-    fake_redis = MagicMock()
-    monkeypatch.setattr(login_attempt.redis, "Redis", fake_redis)
+    memcached_factory = MagicMock(return_value="memcached-client")
+    monkeypatch.setattr(login_attempt, "_create_memcached_client", memcached_factory)
+    redis_factory = MagicMock()
+    monkeypatch.setattr(login_attempt, "_create_redis_client", redis_factory)
+
+    cache = login_attempt._create_cache_client()
+
+    assert isinstance(cache, login_attempt._MemcachedCache)
+    assert cache._client == "memcached-client"
+    memcached_factory.assert_called_once_with()
+    redis_factory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "provider", ["", "Redis", "MEMCACHED", " redis", "memcached ", "database"]
+)
+def test_invalid_cache_provider_raises_clear_error(monkeypatch, provider):
+    monkeypatch.setenv("CACHE_PROVIDER", provider)
+    redis_factory = MagicMock()
+    memcached_factory = MagicMock()
+    monkeypatch.setattr(login_attempt, "_create_redis_client", redis_factory)
+    monkeypatch.setattr(login_attempt, "_create_memcached_client", memcached_factory)
 
     with pytest.raises(ValueError, match="CACHE_PROVIDER"):
-        login_attempt._create_redis_client()
-    fake_redis.assert_not_called()
+        login_attempt._create_cache_client()
+    redis_factory.assert_not_called()
+    memcached_factory.assert_not_called()
+
+
+def test_memcached_client_uses_official_defaults(monkeypatch):
+    monkeypatch.delenv("MEMCACHED_HOST", raising=False)
+    monkeypatch.delenv("MEMCACHED_PORT", raising=False)
+    created = {}
+    sentinel = object()
+
+    def fake_client(servers):
+        created["servers"] = servers
+        return sentinel
+
+    monkeypatch.setattr(login_attempt.pylibmc, "Client", fake_client)
+
+    assert login_attempt._create_memcached_client() is sentinel
+    assert created == {"servers": ["memcached:11211"]}
+
+
+def test_memcached_client_uses_env_overrides(monkeypatch):
+    monkeypatch.setenv("MEMCACHED_HOST", "memcached.internal")
+    monkeypatch.setenv("MEMCACHED_PORT", "11212")
+    created = {}
+
+    def fake_client(servers):
+        created["servers"] = servers
+        return object()
+
+    monkeypatch.setattr(login_attempt.pylibmc, "Client", fake_client)
+
+    login_attempt._create_memcached_client()
+    assert created == {"servers": ["memcached.internal:11212"]}
+
+
+def test_redis_adapter_sets_timeout_only_on_first_increment():
+    client = FakeRedisClient()
+    cache = login_attempt._RedisCache(client)
+
+    assert cache.increment("SeafdavLoginAttempt_test", 600) == 1
+    assert cache.increment("SeafdavLoginAttempt_test", 600) == 2
+
+    assert client.expire_calls == [("SeafdavLoginAttempt_test", 600)]
+
+
+def test_memcached_adapter_adds_then_increments_without_refreshing_timeout():
+    client = FakeMemcachedClient()
+    cache = login_attempt._MemcachedCache(client)
+
+    assert cache.increment("SeafdavLoginAttempt_test", 600) == 1
+    assert cache.increment("SeafdavLoginAttempt_test", 600) == 2
+    assert cache.increment("SeafdavLoginAttempt_test", 600) == 3
+
+    assert client.add_calls == [("SeafdavLoginAttempt_test", 1, 600)]
+    assert client.timeouts == {"SeafdavLoginAttempt_test": 600}
+
+
+def test_memcached_adapter_recovers_when_add_loses_race():
+    class RacingClient(FakeMemcachedClient):
+        def __init__(self):
+            super().__init__()
+            self.data["SeafdavLoginAttempt_test"] = 1
+            self.timeouts["SeafdavLoginAttempt_test"] = 600
+            self.incr_failed_once = False
+
+        def incr(self, key, delta=1):
+            if not self.incr_failed_once:
+                self.incr_failed_once = True
+                raise login_attempt.pylibmc.NotFound(key)
+            return super().incr(key, delta)
+
+        def add(self, key, value, timeout):
+            self.add_calls.append((key, value, timeout))
+            return False
+
+    client = RacingClient()
+    cache = login_attempt._MemcachedCache(client)
+
+    assert cache.increment("SeafdavLoginAttempt_test", 600) == 2
+    assert client.add_calls == [("SeafdavLoginAttempt_test", 1, 600)]
+    assert client.timeouts == {"SeafdavLoginAttempt_test": 600}
+
+
+def test_memcached_cache_incr_get_and_clear(monkeypatch):
+    client = FakeMemcachedClient()
+    cache = login_attempt._MemcachedCache(client)
+    monkeypatch.setattr(login_attempt, "cache", cache)
+    monkeypatch.setattr(login_attempt.seahub_settings, "LOGIN_ATTEMPT_TIMEOUT", 600)
+
+    assert login_attempt.incr_login_failed_attempts("alice", "192.0.2.5") == 1
+    assert login_attempt.incr_login_failed_attempts("alice", "192.0.2.5") == 2
+    assert login_attempt.get_login_failed_attempts("alice", "192.0.2.5") == 2
+    assert client.timeouts == {
+        "SeafdavLoginAttempt_username_alice": 600,
+        "SeafdavLoginAttempt_ip_192.0.2.5": 600,
+    }
+
+    login_attempt.clear_login_failed_attempts("alice", "192.0.2.5")
+    assert login_attempt.get_login_failed_attempts("alice", "192.0.2.5") == 0
 
 
 def test_get_login_failed_attempts_returns_max_of_username_and_ip(fake_cache):

@@ -49,14 +49,12 @@ class FakeLoginAttemptCache:
     def get(self, key, default=None):
         return self.data.get(key, default)
 
-    def incr(self, key, delta=1):
-        current = int(self.data.get(key, 0))
-        self.data[key] = current + delta
-        return current + delta
-
-    def expire(self, key, timeout):
-        self.timeouts[key] = timeout
-        return True
+    def increment(self, key, timeout):
+        value = int(self.data.get(key, 0)) + 1
+        self.data[key] = value
+        if value == 1:
+            self.timeouts[key] = timeout
+        return value
 
     def delete(self, key):
         self.data.pop(key, None)
