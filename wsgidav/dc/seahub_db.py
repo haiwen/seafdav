@@ -1,3 +1,4 @@
+import datetime
 import os
 from urllib.parse import quote_plus
 
@@ -96,3 +97,43 @@ def ping_connection(dbapi_connection, connection_record, connection_proxy):
 
         # Raise DisconnectionError so the pool would create a new connection
         raise DisconnectionError()
+
+
+def record_login_failure(session_cls, username, environ):
+    """Record a failed login attempt in the Seahub login log."""
+    environ = environ or {}
+    x_forwarded_for = environ.get("HTTP_X_FORWARDED_FOR")
+    if x_forwarded_for:
+        login_ip = x_forwarded_for.split(",")[0]
+    else:
+        login_ip = environ.get("REMOTE_ADDR", "-")
+
+    _logger.warning('Login failed, email/username: %s, ip: %s', username, login_ip)
+
+    if not session_cls:
+        return
+
+    session = None
+    try:
+        session = session_cls()
+        login_date = datetime.datetime.now(
+            datetime.timezone.utc
+        ).replace(tzinfo=None)
+        userloginlog = Base.classes.sysadmin_extra_userloginlog
+        session.add(userloginlog(
+            username=username,
+            login_date=login_date,
+            login_ip=login_ip,
+            login_success=False,
+        ))
+        session.commit()
+    except Exception as e:
+        _logger.exception('Failed to record login failure: %s', e)
+        if session:
+            try:
+                session.rollback()
+            except Exception:
+                pass
+    finally:
+        if session:
+            session.close()
