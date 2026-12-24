@@ -1,7 +1,7 @@
 import os
-from urllib.parse import quote_plus
 
 from sqlalchemy import create_engine
+from sqlalchemy.engine import URL
 from sqlalchemy.event import contains as has_event_listener, listen as add_event_listener
 from sqlalchemy.exc import DisconnectionError
 from sqlalchemy.orm import sessionmaker
@@ -12,20 +12,24 @@ import wsgidav.util as util
 
 Base = automap_base()
 _logger = util.get_module_logger(__name__)
+_DB_ERROR_PREFIX = 'Failed to init seahub database'
 
 
 def init_db_session_class():
+    _logger.info('Init seahub database...')
     try:
-        _logger.info('Init seahub database...')
         engine = create_seahub_db_engine()
         Base.prepare(engine, reflect=True)
         Session = sessionmaker(bind=engine)
         return Session
-    except ImportError:
-        return None
     except Exception as e:
-        _logger.warning('Failed to init seahub db: %s.', e)
-        return None
+        detail = str(e) or repr(e)
+        if isinstance(e, RuntimeError) and detail.startswith(_DB_ERROR_PREFIX):
+            _logger.error('%s.', detail)
+            raise
+        msg = f'{_DB_ERROR_PREFIX}: {detail}'
+        _logger.error(msg)
+        raise RuntimeError(msg) from e
 
 
 def create_seahub_db_engine():
@@ -46,23 +50,50 @@ def create_seahub_db_engine():
         'NAME': os.environ.get('SEAFILE_MYSQL_DB_SEAHUB_DB_NAME')
     }
 
-    db_host = db_infos.get('HOST', '127.0.0.1')
-    db_port = int(db_infos.get('PORT', '3306'))
+    db_host = db_infos.get('HOST')
+    if db_host is None:
+        db_host = '127.0.0.1'
+    raw_port = db_infos.get('PORT')
+    if raw_port is None:
+        raw_port = '3306'
+    try:
+        db_port = int(raw_port)
+    except (TypeError, ValueError):
+        raise RuntimeError(
+            f'{_DB_ERROR_PREFIX}: invalid db port: {raw_port!r}.'
+        ) from None
+    if not 1 <= db_port <= 65535:
+        raise RuntimeError(f'{_DB_ERROR_PREFIX}: invalid db port: {raw_port!r}.')
+    if not db_host:
+        raise RuntimeError(f'{_DB_ERROR_PREFIX}: invalid db host: {db_host!r}.')
+
+    if db_host.startswith('/'):
+        # Unix socket paths may contain spaces; keep the raw path for pymysql.
+        url_host = 'localhost'
+        url_query = {'unix_socket': db_host, 'charset': 'utf8'}
+    else:
+        url_host = db_host
+        if url_host.startswith('[') and url_host.endswith(']'):
+            url_host = url_host[1:-1]
+        url_query = {'charset': 'utf8'}
+
     db_name = db_infos.get('NAME')
     if not db_name:
-        _logger.warning('Failed to init seahub db, db name is not set.')
-        return
+        raise RuntimeError(f'{_DB_ERROR_PREFIX}: db name is not set.')
     db_user = db_infos.get('USER')
     if not db_user:
-        _logger.warning('Failed to init seahub db, db user is not set.')
-        return
+        raise RuntimeError(f'{_DB_ERROR_PREFIX}: db user is not set.')
     db_passwd = db_infos.get('PASSWORD')
 
-    if db_passwd and not db_host.startswith('/'):
-        db_url = f"mysql+pymysql://{db_user}:{quote_plus(db_passwd)}@{db_host}:{db_port}/{db_name}?charset=utf8"
-
-    if not db_passwd and db_host.startswith('/'):
-        db_url = f"mysql+pymysql://{db_user}:@localhost:{db_port}/{db_name}?unix_socket={db_host}&charset=utf8"
+    db_url = URL.create(
+        'mysql+pymysql',
+        username=db_user,
+        password=db_passwd,
+        host=url_host,
+        port=db_port,
+        database=db_name,
+        query=url_query,
+    )
 
     # Add pool recycle, or mysql connection will be closed by mysqld if idle
     # for too long.
