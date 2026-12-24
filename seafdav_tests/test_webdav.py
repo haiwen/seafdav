@@ -121,7 +121,7 @@ class SeafDAVTestCase(unittest.TestCase):
 
         with tmp_repo() as repo:
             entries = verify_repos_count(nrepos + 1)
-            self.assertIn(repo.get('name'), [dav_basename(f) for f in entries])
+            self.assertIn(repo.get('id'), [dav_basename(f) for f in entries])
 
     def test_file_ops(self):
         """Test list/add/remove files and folders"""
@@ -321,18 +321,30 @@ class SeafDAVTestCase(unittest.TestCase):
                                               '/existing-target-dir/sentinel.txt', expected)
 
     def test_repo_name_conflict(self):
-        """Test the case when multiple repos have the same name"""
+        """Same-name repos are listed and addressed by their library IDs."""
         repo_name = randstring(length=20)
         with tmp_repo(name=repo_name) as ra:
             with tmp_repo(name=repo_name) as rb:
                 davrepos = davclient.list_repos()
-                repos = [r for r in davrepos if dav_basename(r).startswith(repo_name)]
-                self.assertHasLen(repos, 2)
-                repos = sorted(repos, key = lambda x: x.name)
-                if rb.get('id') < ra.get('id'):
-                    rb, ra = ra, rb
-                self.assertEqual(dav_basename(repos[0]), '%s-%s' % (repo_name, ra.get('id')[:6]))
-                self.assertEqual(dav_basename(repos[1]), '%s-%s' % (repo_name, rb.get('id')[:6]))
+                names = [dav_basename(r) for r in davrepos]
+                self.assertIn(ra.get('id'), names)
+                self.assertIn(rb.get('id'), names)
+                self.assertNotIn(repo_name, names)
+
+                # Names and legacy suffixed names are not paths anymore.
+                for old_name in (
+                    repo_name,
+                    '%s-%s' % (repo_name, ra.get('id')[:6]),
+                    '%s-%s' % (repo_name, ra.get('id')),
+                ):
+                    with self.assertRaises(WebDAVOperationFailed) as cm:
+                        davclient.repo_listdir({'id': old_name}, '/')
+                    self.assertEqual(cm.exception.actual_code, 404)
+
+                # Every library is addressable by its full library ID.
+                for repo in (ra, rb):
+                    entries = davclient.repo_listdir({'id': repo['id']}, '/')
+                    self.assertEmpty(entries)
 
     @use_tmp_repo
     def test_quota_check(self):

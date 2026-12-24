@@ -49,8 +49,8 @@ class SeafDavClient(object):
                 for e in entries if self._normalize_name(e.name) != '/']
 
     def repo_listdir(self, repo, path='/'):
-        repo_name = repo.get('name')
-        path = posixpath.join('/', repo_name, path.lstrip('/'))
+        repo_id = repo.get('id')
+        path = posixpath.join('/', repo_id, path.lstrip('/'))
         if not path.endswith('/'):
             path += '/'
         entries = [e._replace(name=self._normalize_name(e.name))
@@ -60,42 +60,42 @@ class SeafDavClient(object):
         return [e for e in entries if e.name != path]
 
     def repo_mkdir(self, repo, parentdir, dirname, safe=False):
-        repo_name = repo.get('name')
-        fullpath = posixpath.join('/', repo_name, parentdir.lstrip('/'), dirname)
+        repo_id = repo.get('id')
+        fullpath = posixpath.join('/', repo_id, parentdir.lstrip('/'), dirname)
         self._dav.mkdir(fullpath, safe)
 
     def repo_getfile(self, repo, path):
         fobj = io.BytesIO()
-        repo_name = repo.get('name')
-        fullpath = posixpath.join('/', repo_name, path.lstrip('/'))
+        repo_id = repo.get('id')
+        fullpath = posixpath.join('/', repo_id, path.lstrip('/'))
         self._dav.download(fullpath, fobj)
         return fobj.getvalue()
 
     def repo_uploadfile(self, repo, localpath_or_fileobj, path):
-        repo_name = repo.get('name')
-        fullpath = posixpath.join('/', repo_name, path.lstrip('/'))
+        repo_id = repo.get('id')
+        fullpath = posixpath.join('/', repo_id, path.lstrip('/'))
         self._dav.upload(localpath_or_fileobj, fullpath)
 
     def repo_removedir(self, repo, path):
-        repo_name = repo.get('name')
-        fullpath = posixpath.join('/', repo_name, path.lstrip('/'))
+        repo_id = repo.get('id')
+        fullpath = posixpath.join('/', repo_id, path.lstrip('/'))
         self._dav.rmdir(fullpath)
 
     def repo_removefile(self, repo, path):
-        repo_name = repo.get('name')
-        fullpath = posixpath.join('/', repo_name, path.lstrip('/'))
+        repo_id = repo.get('id')
+        fullpath = posixpath.join('/', repo_id, path.lstrip('/'))
         self._dav.delete(fullpath)
 
     def repo_copy(self, src_repo, src_path, dst_repo, dst_path):
-        src_name = src_repo.get('name')
-        dst_name = dst_repo.get('name')
-        src_fullpath = posixpath.join('/', src_name, src_path.lstrip('/'))
-        dst_fullpath = posixpath.join('/', dst_name, dst_path.lstrip('/'))
+        src_id = src_repo.get('id')
+        dst_id = dst_repo.get('id')
+        src_fullpath = posixpath.join('/', src_id, src_path.lstrip('/'))
+        dst_fullpath = posixpath.join('/', dst_id, dst_path.lstrip('/'))
         self._dav.copy(src_fullpath, dst_fullpath)
 
     def repo_move(self, src_repo, src_path, dst_repo, dst_path):
-        src_name = src_repo.get('name')
-        dst_name = dst_repo.get('name')
-        src_fullpath = posixpath.join('/', src_name, src_path.lstrip('/'))
-        dst_fullpath = posixpath.join('/', dst_name, dst_path.lstrip('/'))
+        src_id = src_repo.get('id')
+        dst_id = dst_repo.get('id')
+        src_fullpath = posixpath.join('/', src_id, src_path.lstrip('/'))
+        dst_fullpath = posixpath.join('/', dst_id, dst_path.lstrip('/'))
         self._dav.move(src_fullpath, dst_fullpath)

@@ -298,7 +298,6 @@ def _loadSeafileSettings(config):
     }
     share_name = '/seafdav'
     timeout = 1200
-    show_repo_id = True
 
     seafdav_conf = os.environ.get('SEAFDAV_CONF')
     if seafdav_conf and os.path.exists(seafdav_conf):
@@ -311,12 +310,10 @@ def _loadSeafileSettings(config):
             share_name = cp.get(section_name, 'share_name')
         if cp.has_option(section_name, 'timeout'):
             timeout = cp.get(section_name, 'timeout')
-        if cp.has_option(section_name, 'show_repo_id'):
-            show_repo_id = cp.get(section_name, 'show_repo_id').lower() == 'true'
 
     # Setup provider mapping for Seafile. E.g. /seafdav -> seafile provider.
     provider_mapping = {}
-    provider_mapping[share_name] = SeafileProvider(show_repo_id=show_repo_id)
+    provider_mapping[share_name] = SeafileProvider()
     config['provider_mapping'] = provider_mapping
     config['workers'] = os.environ.get('SEAFDAV_WORKERS', 5)
     config['timeout'] = timeout

@@ -102,10 +102,6 @@ def check_file_lock(repo_id, path, username):
         raise DAVError(HTTP_INTERNAL_ERROR, "Failed to check file lock")
 
 
-def sort_repo_list(repos):
-    return sorted(repos, key=lambda r: r.id)
-
-
 class BlockMap(object):
     def __init__(self):
         self.block_sizes = []
@@ -403,11 +399,11 @@ class SeafileResource(DAVNonCollection):
         parts = dest_path.strip("/").split("/", 1)
         if len(parts) <= 1:
             raise DAVError(HTTP_BAD_REQUEST)
-        repo_name = parts[0]
+        repo_id = parts[0]
         rel_path = parts[1]
 
         dest_dir, dest_file = os.path.split(rel_path)
-        dest_repo = getRepoByName(repo_name, self.username, self.org_id, self.is_guest)
+        dest_repo = getRepoById(repo_id, self.username, self.org_id, self.is_guest)
         if dest_repo.id is None:
             raise DAVError(HTTP_BAD_REQUEST)
 
@@ -446,11 +442,11 @@ class SeafileResource(DAVNonCollection):
         parts = dest_path.strip("/").split("/", 1)
         if len(parts) <= 1:
             raise DAVError(HTTP_BAD_REQUEST)
-        repo_name = parts[0]
+        repo_id = parts[0]
         rel_path = parts[1]
 
         dest_dir, dest_file = os.path.split(rel_path)
-        dest_repo = getRepoByName(repo_name, self.username, self.org_id, self.is_guest)
+        dest_repo = getRepoById(repo_id, self.username, self.org_id, self.is_guest)
         if dest_repo.id is None:
             raise DAVError(HTTP_BAD_REQUEST)
 
@@ -499,6 +495,9 @@ class SeafDirResource(DAVCollection):
         return None
 
     def get_display_name(self):
+        # A library's name is display-only; its path segment is its ID.
+        if not self.rel_path:
+            return self.repo.name
         return self.name
 
     def get_directory_info(self):
@@ -706,11 +705,11 @@ class SeafDirResource(DAVCollection):
         parts = dest_path.strip("/").split("/", 1)
         if len(parts) <= 1:
             raise DAVError(HTTP_BAD_REQUEST)
-        repo_name = parts[0]
+        repo_id = parts[0]
         rel_path = parts[1]
 
         dest_dir, dest_file = os.path.split(rel_path)
-        dest_repo = getRepoByName(repo_name, self.username, self.org_id, self.is_guest)
+        dest_repo = getRepoById(repo_id, self.username, self.org_id, self.is_guest)
 
         if dest_repo.id is None or self.rel_path is None or self.username is None:
             raise DAVError(HTTP_BAD_REQUEST)
@@ -748,11 +747,11 @@ class SeafDirResource(DAVCollection):
         parts = dest_path.strip("/").split("/", 1)
         if len(parts) <= 1:
             raise DAVError(HTTP_BAD_REQUEST)
-        repo_name = parts[0]
+        repo_id = parts[0]
         rel_path = parts[1]
 
         dest_dir, dest_file = os.path.split(rel_path)
-        dest_repo = getRepoByName(repo_name, self.username, self.org_id, self.is_guest)
+        dest_repo = getRepoById(repo_id, self.username, self.org_id, self.is_guest)
 
         if dest_repo.id is None or self.rel_path is None or self.username is None:
             raise DAVError(HTTP_BAD_REQUEST)
@@ -785,10 +784,9 @@ class SeafDirResource(DAVCollection):
 
 class RootResource(DAVCollection):
 
-    def __init__(self, username, environ, show_repo_id):
+    def __init__(self, username, environ):
         super(RootResource, self).__init__("/", environ)
         self.username = username
-        self.show_repo_id = show_repo_id
         self.org_id = environ.get('seafile.org_id', '')
         self.is_guest = environ.get('seafile.is_guest', False)
 
@@ -814,68 +812,22 @@ class RootResource(DAVCollection):
         return True
 
     def get_member_names(self):
+        """Return library IDs as the root's child names."""
         all_repos = getAccessibleRepos(self.username, self.org_id, self.is_guest)
-
-        name_hash = {}
-        for r in all_repos:
-            r_list = name_hash[r.name]
-            if not r_list:
-                name_hash[r.name] = [r]
-            else:
-                r_list.append(r)
-
-        namelist = []
-        for r_list in name_hash.values():
-            if len(r_list) == 1:
-                repo = r_list[0]
-                namelist.append(repo.name)
-            else:
-                for repo in sort_repo_list(r_list):
-                    unique_name = repo.name + "-" + repo.id[:6]
-                    namelist.append(unique_name)
-
-        return namelist
+        return [repo.id for repo in all_repos]
 
     def get_member(self, name):
-        repo = getRepoByName(name, self.username, self.org_id, self.is_guest)
-        return self._createRootRes(repo, name)
+        repo = getRepoById(name, self.username, self.org_id, self.is_guest)
+        return self._createRootRes(repo)
 
     def get_member_list(self):
-        """
-        Overwrite this method for better performance.
-        The default implementation call getMemberNames() then call getMember()
-        for each name. This calls getAccessibleRepos() for too many times.
-        """
+        """Return root children whose path segments are library IDs."""
         all_repos = getAccessibleRepos(self.username, self.org_id, self.is_guest)
+        return [self._createRootRes(repo) for repo in all_repos]
 
-        name_hash = {}
-        for r in all_repos:
-            r_list = name_hash.get(r.name, [])
-            if not r_list:
-                name_hash[r.name] = [r]
-            else:
-                r_list.append(r)
-
-        member_list = []
-        for r_list in name_hash.values():
-            if len(r_list) == 1:
-                repo = r_list[0]
-                unique_name = repo.name
-                if self.show_repo_id:
-                    unique_name = repo.name + "-" + repo.id[:6]
-                res = self._createRootRes(repo, unique_name)
-                member_list.append(res)
-            else:
-                for repo in sort_repo_list(r_list):
-                    unique_name = repo.name + "-" + repo.id[:6]
-                    res = self._createRootRes(repo, unique_name)
-                    member_list.append(res)
-
-        return member_list
-
-    def _createRootRes(self, repo, name):
+    def _createRootRes(self, repo):
         obj = get_repo_root_seafdir(repo)
-        return SeafDirResource("/" + name, repo, "", obj, self.environ)
+        return SeafDirResource("/" + repo.id, repo, "", obj, self.environ)
 
     # --- Read / write ---------------------------------------------------------
 
@@ -897,10 +849,9 @@ class RootResource(DAVCollection):
 
 class SeafileProvider(DAVProvider):
 
-    def __init__(self, show_repo_id, readonly=False):
+    def __init__(self, *, readonly=False):
         super(SeafileProvider, self).__init__()
         self.readonly = readonly
-        self.show_repo_id = show_repo_id
         self.tmpdir = os.path.join(SEAFILE_DATA_DIR, "webdavtmp")
         self.block_map = {}
         self.block_map_lock = Lock()
@@ -944,7 +895,7 @@ class SeafileProvider(DAVProvider):
         is_guest = environ.get("seafile.is_guest", False)
 
         if path == "/" or path == "":
-            return RootResource(username, environ, self.show_repo_id)
+            return RootResource(username, environ)
 
         path = path.rstrip("/")
         try:
@@ -980,9 +931,9 @@ def resolvePath(path, username, org_id, is_guest):
     segments = path.strip("/").split("/")
     if len(segments) == 0:
         raise DAVError(HTTP_BAD_REQUEST)
-    repo_name = segments.pop(0)
+    repo_id = segments.pop(0)
 
-    repo = getRepoByName(repo_name, username, org_id, is_guest)
+    repo = getRepoById(repo_id, username, org_id, is_guest)
 
     rel_path = ""
     obj = get_repo_root_seafdir(repo)
@@ -1030,24 +981,17 @@ def get_repo_root_seafdir(repo):
     return fs_mgr.load_seafdir(repo.store_id, repo.version, root_id)
 
 
-def getRepoByName(repo_name, username, org_id, is_guest):
-    repos = getAccessibleRepos(username, org_id, is_guest)
+def getRepoById(repo_id, username, org_id, is_guest):
+    """Return the accessible library with the given ID.
 
-    ret_repo = None
-    for repo in repos:
-        if repo.name == repo_name:
-            ret_repo = repo
-            break
+    Library IDs are the only path-level identity.  Library names are
+    display-only and are never used to resolve a path.
+    """
+    for repo in getAccessibleRepos(username, org_id, is_guest):
+        if repo.id == repo_id:
+            return repo
 
-    if not ret_repo:
-        for repo in repos:
-            if repo.name + "-" + repo.id[:6] == repo_name:
-                ret_repo = repo
-                break
-        if not ret_repo:
-            raise DAVError(HTTP_NOT_FOUND)
-
-    return ret_repo
+    raise DAVError(HTTP_NOT_FOUND)
 
 
 def getAccessibleRepos(username, org_id, is_guest):
